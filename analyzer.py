@@ -1,170 +1,166 @@
 """
 MongoDB Query Metrics Analyzer - Analysis Module
 """
-import statistics
 from collections import defaultdict
-from typing import Dict, List, Any, DefaultDict, Tuple
-
-def extract_match_shape_and_hash(batch: Dict) -> Tuple[str, tuple, str]:
-    """Extract the shape of the $match query and namespace"""
-    pipeline = batch.get("key", {}).get("queryShape", {}).get("pipeline", [])
-    original_hash = batch.get("queryShapeHash", "")
-    namespace = batch.get("key", {}).get("queryShape", {}).get("cmdNs", "")
-    
-    field_names = []
-    for stage in pipeline:
-        if "$match" in stage:
-            # Get all field names recursively
-            field_names = get_field_names(stage["$match"])
-            # Sort field names for consistent identification
-            field_names.sort()
-            break
-    
-    return original_hash, tuple(field_names), namespace  # Use tuple for hashability
+from typing import Dict, List
 
 
-def get_field_names(obj: Dict, prefix="") -> List[str]:
-    """Recursively get all field names in a dictionary"""
-    field_names = []
+def _get_entries(data) -> List[Dict]:
+    """Extract the list of query stat entries from either input format.
+
+    Accepts:
+      - The collect_stats.py format: {"entries": [...]}
+      - The legacy mongosh cursor format: {"cursor": {"firstBatch": [...]}}
+      - A raw list
+
+    Raises ValueError for unrecognised structures so callers fail loudly.
+    """
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        if "entries" in data:
+            return data["entries"]
+        if "cursor" in data and "firstBatch" in data["cursor"]:
+            return data["cursor"]["firstBatch"]
+    raise ValueError(
+        "Unrecognised input format: expected a list of entries, "
+        '{"entries": [...]}, or {"cursor": {"firstBatch": [...]}}'
+    )
+
+
+def _get_field_names(obj: Dict, prefix="") -> List[str]:
+    """Recursively collect filter field names, skipping operator keys."""
+    names = []
     if isinstance(obj, dict):
         for key, value in obj.items():
-            # Skip operators (keys starting with $)
             if key.startswith("$"):
-                # If it's a logical operator, process its contents
-                if key in ["$and", "$or", "$nor"]:
+                if key in ("$and", "$or", "$nor"):
                     for item in value:
-                        field_names.extend(get_field_names(item, prefix))
+                        names.extend(_get_field_names(item, prefix))
                 continue
-                
-            new_prefix = f"{prefix}.{key}" if prefix else key
-            # If value is a dict and contains operators, add the field name
-            if isinstance(value, dict) and any(k.startswith("$") for k in value.keys()):
-                field_names.append(new_prefix)
-            
-            # Continue recursion
-            field_names.extend(get_field_names(value, new_prefix))
+            full = f"{prefix}.{key}" if prefix else key
+            if isinstance(value, dict) and any(k.startswith("$") for k in value):
+                names.append(full)
+            names.extend(_get_field_names(value, full))
     elif isinstance(obj, list):
         for item in obj:
-            field_names.extend(get_field_names(item, prefix))
-            
-    return field_names
+            names.extend(_get_field_names(item, prefix))
+    return names
 
-def analyze_metrics(data: Dict) -> tuple:
-    """Analyze metrics from MongoDB aggregation data"""
-    # Group hashes by field names (shape)
-    shape_to_hashes = defaultdict(list)
-    hash_to_metrics = defaultdict(list)
-    hash_to_namespace = {}  # Store namespace for each hash
-    original_data = {}  # Store original data for drill-down
-    
-    for batch in data.get("cursor", {}).get("firstBatch", []):
-        query_shape_hash, field_names, namespace = extract_match_shape_and_hash(batch)
-        
-        if query_shape_hash and "metrics" in batch:
-            shape_to_hashes[field_names].append(query_shape_hash)
-            hash_to_metrics[query_shape_hash].append(batch["metrics"])
-            hash_to_namespace[query_shape_hash] = namespace
-            
-            # Store original data for drill-down
-            if query_shape_hash not in original_data:
-                original_data[query_shape_hash] = {
-                    "query_shape": batch.get("key", {}).get("queryShape", {}),
-                    "metrics": [],
-                    "namespace": namespace
-                }
-            original_data[query_shape_hash]["metrics"].append(batch["metrics"])
-    
-    # Assign shape IDs
+
+def _extract_field_names(query_shape: Dict) -> List[str]:
+    """Return sorted, deduplicated filter field names for display."""
+    command = query_shape.get("command", "")
+    if command == "find":
+        raw = _get_field_names(query_shape.get("filter", {}))
+    else:
+        raw = []
+        for stage in query_shape.get("pipeline", []):
+            if "$match" in stage:
+                raw = _get_field_names(stage["$match"])
+                break
+    return sorted(set(raw))
+
+
+def _ns_string(ns) -> str:
+    if isinstance(ns, dict) and "db" in ns and "coll" in ns:
+        return f"{ns['db']}.{ns['coll']}"
+    return str(ns) if ns else ""
+
+
+def _sum_metric(metric: Dict, key: str) -> int:
+    return metric.get(key, {}).get("sum", 0)
+
+
+def analyze_metrics(data) -> Dict:
+    """Group entries by queryShapeHash, aggregate metrics across shard entries.
+
+    Returns a dict keyed by integer shape_id:
+    {
+        "hash": str,
+        "namespace": str,         # "db.coll"
+        "command": str,           # "find" | "aggregate" | ...
+        "field_names": list[str], # filter fields, for display only
+        "query_shape": dict,      # raw queryShape from the first entry
+        "shard_count": int,       # number of shard entries for this hash
+        "shard_entries": list,    # per-shard metric rows
+        "metrics": {              # totals across all shards
+            "execCount": int,
+            "avgExecMs": float,
+            "totalExecMs": float,
+            "docsReturned": int,
+            "keysExamined": int,
+            "docsExamined": int,
+        }
+    }
+    """
+    # Collect all entries per hash (multiple entries = multiple shards)
+    by_hash: Dict[str, list] = defaultdict(list)
+    for entry in _get_entries(data):
+        h = entry.get("queryShapeHash", "")
+        if h and "metrics" in entry:
+            by_hash[h].append(entry)
+
     shapes = {}
-    shape_id_counter = 1
-    
-    for field_names in shape_to_hashes.keys():
-        shapes[shape_id_counter] = {
-            "field_names": list(field_names),
-            "hashes": shape_to_hashes[field_names],
-            "original_data": {hash_val: original_data[hash_val] for hash_val in shape_to_hashes[field_names]}
+    for shape_id, (hash_val, entries) in enumerate(by_hash.items(), start=1):
+        query_shape = entries[0].get("key", {}).get("queryShape", {})
+        ns = query_shape.get("cmdNs", {})
+        ns_str = _ns_string(ns)
+
+        # Skip internal admin shapes
+        if isinstance(ns, dict) and ns.get("db") == "admin":
+            continue
+
+        shard_entries = []
+        total_exec_count = 0
+        total_exec_micros = 0
+        total_docs_returned = 0
+        total_keys_examined = 0
+        total_docs_examined = 0
+
+        for entry in entries:
+            m = entry["metrics"]
+            exec_count = m.get("execCount", 0)
+            exec_micros = _sum_metric(m, "totalExecMicros")
+            docs_returned = _sum_metric(m, "docsReturned")
+            keys_examined = _sum_metric(m, "keysExamined")
+            docs_examined = _sum_metric(m, "docsExamined")
+
+            avg_ms = (exec_micros / exec_count / 1000.0) if exec_count > 0 else 0.0
+
+            shard_entries.append({
+                "execCount": exec_count,
+                "avgExecMs": round(avg_ms, 2),
+                "totalExecMs": round(exec_micros / 1000.0, 2),
+                "docsReturned": docs_returned,
+                "keysExamined": keys_examined,
+                "docsExamined": docs_examined,
+            })
+
+            total_exec_count += exec_count
+            total_exec_micros += exec_micros
+            total_docs_returned += docs_returned
+            total_keys_examined += keys_examined
+            total_docs_examined += docs_examined
+
+        avg_exec_ms = (total_exec_micros / total_exec_count / 1000.0) if total_exec_count > 0 else 0.0
+
+        shapes[shape_id] = {
+            "hash": hash_val,
+            "namespace": ns_str,
+            "command": query_shape.get("command", ""),
+            "field_names": _extract_field_names(query_shape),
+            "query_shape": query_shape,
+            "shard_count": len(entries),
+            "shard_entries": shard_entries,
+            "metrics": {
+                "execCount": total_exec_count,
+                "avgExecMs": round(avg_exec_ms, 2),
+                "totalExecMs": round(total_exec_micros / 1000.0, 2),
+                "docsReturned": total_docs_returned,
+                "keysExamined": total_keys_examined,
+                "docsExamined": total_docs_examined,
+            },
         }
-        shape_id_counter += 1
-    
-    # Calculate statistics for each shape
-    results = {}
-    for shape_id, shape_info in shapes.items():
-        # Initialize metrics containers
-        shape_results = {
-            "shapes_count": 0,
-            "execCount": {
-                "total": 0
-            },
-            "avgExecMillis": {
-                "values": [],
-                "avg": 0
-            },
-            "totalExecMillis": {
-                "avg": 0
-            },
-            "docsReturned": {
-                "avg": 0,
-                "total": 0
-            },
-            "keysExamined": {
-                "avg": 0,
-                "total": 0
-            },
-            "docsExamined": {
-                "avg": 0,
-                "total": 0
-            }
-        }
-        
-        # Process each hash separately to calculate per-hash average execution time
-        for hash_val in shape_info["hashes"]:
-            metrics_list = hash_to_metrics[hash_val]
-            shape_results["shapes_count"] += len(metrics_list)
-            
-            # Calculate average execution time for this hash
-            for metric in metrics_list:
-                # Execution count
-                exec_count = metric.get("execCount", 0)
-                shape_results["execCount"]["total"] += exec_count
-                
-                # Calculate avg exec time for this hash (totalExecMicros.sum / execCount)
-                if "totalExecMicros" in metric and "sum" in metric["totalExecMicros"] and exec_count > 0:
-                    total_exec_sum = metric["totalExecMicros"]["sum"]
-                    avg_exec_time = (total_exec_sum / exec_count) / 1000.0  # Convert to ms
-                    shape_results["avgExecMillis"]["values"].append(avg_exec_time)
-                
-                # Total execution time in ms
-                if "totalExecMicros" in metric and "sum" in metric["totalExecMicros"]:
-                    total_exec_ms = metric["totalExecMicros"]["sum"] / 1000.0
-                    shape_results["totalExecMillis"]["avg"] += total_exec_ms
-                
-                # Docs returned
-                if "docsReturned" in metric and "sum" in metric["docsReturned"]:
-                    docs_sum = metric["docsReturned"]["sum"]
-                    shape_results["docsReturned"]["total"] += docs_sum
-                
-                # Keys examined
-                if "keysExamined" in metric and "sum" in metric["keysExamined"]:
-                    keys_sum = metric["keysExamined"]["sum"]
-                    shape_results["keysExamined"]["total"] += keys_sum
-                
-                # Docs examined
-                if "docsExamined" in metric and "sum" in metric["docsExamined"]:
-                    docs_exam_sum = metric["docsExamined"]["sum"]
-                    shape_results["docsExamined"]["total"] += docs_exam_sum
-        
-        # Calculate the average of averages for exec time
-        if shape_results["avgExecMillis"]["values"]:
-            shape_results["avgExecMillis"]["avg"] = statistics.mean(shape_results["avgExecMillis"]["values"])
-        
-        # Calculate average for total execution time
-        metric_count = shape_results["shapes_count"]
-        if metric_count > 0:
-            shape_results["totalExecMillis"]["avg"] /= metric_count
-            shape_results["docsReturned"]["avg"] = shape_results["docsReturned"]["total"] / metric_count
-            shape_results["keysExamined"]["avg"] = shape_results["keysExamined"]["total"] / metric_count
-            shape_results["docsExamined"]["avg"] = shape_results["docsExamined"]["total"] / metric_count
-        
-        results[shape_id] = shape_results
-    
-    return results, shapes
+
+    return shapes
