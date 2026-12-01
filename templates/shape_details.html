@@ -8,67 +8,36 @@
     <script src="https://code.jquery.com/jquery-3.6.0.min.js"></script>
     <script src="https://cdn.datatables.net/1.11.5/js/jquery.dataTables.min.js"></script>
     <style>
-        body {
-            font-family: Arial, sans-serif;
-            margin: 20px;
-            background-color: #f5f5f5;
-        }
-        h1, h2 {
-            color: #333;
-        }
-        .container {
-            background-color: white;
-            padding: 20px;
-            border-radius: 5px;
-            box-shadow: 0 2px 5px rgba(0,0,0,0.1);
-            margin-bottom: 20px;
-        }
-        .field-names {
-            background-color: #f9f9f9;
-            padding: 10px;
-            border-radius: 4px;
-            margin-bottom: 20px;
-            font-family: monospace;
-            white-space: pre-wrap;
-        }
-        .namespace-display {
-            background-color: #f9f9f9;
-            padding: 10px;
-            border-radius: 4px;
-            margin-bottom: 20px;
-            font-family: monospace;
-        }
-        .back-link {
-            margin-bottom: 20px;
-            display: inline-block;
-        }
-        table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-        table.dataTable tbody tr:hover {
-            background-color: #f0f8ff;
-            cursor: pointer;
-        }
+        body { font-family: Arial, sans-serif; margin: 20px; background-color: #f5f5f5; }
+        h1, h2 { color: #333; }
+        .container { background-color: white; padding: 20px; border-radius: 5px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); margin-bottom: 20px; }
+        .mono { background-color: #f9f9f9; padding: 10px; border-radius: 4px; margin-bottom: 10px; font-family: monospace; white-space: pre-wrap; }
+        .back-link { margin-bottom: 20px; display: inline-block; }
+        table { width: 100%; border-collapse: collapse; }
     </style>
 </head>
 <body>
     <div class="container">
         <a href="/" class="back-link">← Back to Summary</a>
         <h1 id="shapeTitle">Loading...</h1>
-        
-        <h2>Namespace:</h2>
-        <div class="namespace-display" id="namespaceDisplay">Loading...</div>
-        
-        <h2>Field Names:</h2>
-        <div class="field-names" id="fieldNames">Loading...</div>
-        
-        <h2>Query Details:</h2>
-        <table id="detailsTable" class="display">
+
+        <h2>Namespace</h2>
+        <div class="mono" id="namespace">Loading...</div>
+
+        <h2>Command</h2>
+        <div class="mono" id="command">Loading...</div>
+
+        <h2>Filter Fields</h2>
+        <div class="mono" id="fieldNames">Loading...</div>
+
+        <h2>Full Hash</h2>
+        <div class="mono" id="hash">Loading...</div>
+
+        <h2>Per-Shard Metrics</h2>
+        <table id="shardTable" class="display">
             <thead>
                 <tr>
-                    <th>Hash</th>
-                    <th>Namespace</th>
+                    <th>Shard</th>
                     <th>Exec Count</th>
                     <th>Avg Exec (ms)</th>
                     <th>Total Exec (ms)</th>
@@ -77,53 +46,44 @@
                     <th>Docs Examined</th>
                 </tr>
             </thead>
-            <tbody>
-                <!-- Data will be loaded here -->
-            </tbody>
+            <tbody></tbody>
         </table>
     </div>
 
     <script>
         $(document).ready(function() {
             const shapeId = {{ shape_id }};
-            
-            // Load shape details
             $.getJSON('/api/shape/' + shapeId, function(data) {
-                // Update page title, namespace, and field names
                 $('#shapeTitle').text(data.shapeId);
-                $('#namespaceDisplay').text(data.namespace || 'N/A');
-                $('#fieldNames').text(data.fieldNames.join(', '));
-                
-                // Initialize DataTable
-                const table = $('#detailsTable').DataTable({
-                    data: data.details,
+                $('#namespace').text(data.namespace || 'N/A');
+                $('#command').text(data.command || 'N/A');
+                $('#fieldNames').text(data.fieldNames.length ? data.fieldNames.join(', ') : '(none)');
+                $('#hash').html('<a href="/query/' + data.hash + '">' + data.hash + '</a>');
+
+                const tableData = data.shardEntries.map((s, i) => ({
+                    shard: data.shardCount > 1 ? 'Shard ' + (i + 1) : 'Single',
+                    execCount: s.execCount,
+                    avgExecMs: s.avgExecMs,
+                    totalExecMs: s.totalExecMs,
+                    docsReturned: s.docsReturned,
+                    keysExamined: s.keysExamined,
+                    docsExamined: s.docsExamined,
+                }));
+
+                $('#shardTable').DataTable({
+                    data: tableData,
                     columns: [
-                        { 
-                            data: 'hashDisplay',
-                            render: function(data, type, row) {
-                                if(type === 'display') {
-                                    return '<a href="/query/' + row.hash + '">' + data + '</a>';
-                                }
-                                return data;
-                            }
-                        },
-                        { data: 'namespace' },
+                        { data: 'shard' },
                         { data: 'execCount' },
                         { data: 'avgExecMs' },
                         { data: 'totalExecMs' },
                         { data: 'docsReturned' },
                         { data: 'keysExamined' },
-                        { data: 'docsExamined' }
+                        { data: 'docsExamined' },
                     ],
-                    order: [[2, 'desc']], // Sort by Exec Count by default
-                    pageLength: 25, // Set default page length to 25
-                    lengthMenu: [10, 25, 50, 100], // Available page length options
-                    columnDefs: [
-                        {
-                            targets: [2, 3, 4, 5, 6, 7],
-                            className: 'dt-right'
-                        }
-                    ]
+                    paging: false,
+                    searching: false,
+                    columnDefs: [{ targets: [1,2,3,4,5,6], className: 'dt-right' }]
                 });
             });
         });

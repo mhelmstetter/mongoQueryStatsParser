@@ -1,0 +1,5 @@
+# Captured $queryStats data and generated reports (contain cluster data)
+query_stats*.json
+query_stats*.html
+query_stats*.tgz
+__pycache__/
